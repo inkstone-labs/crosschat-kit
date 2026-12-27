@@ -1,0 +1,906 @@
+"""Outbound images against the v1.4.0 upload/source/send-job HTTP contract."""
+
+import asyncio
+import base64
+import hashlib
+import io
+from types import SimpleNamespace
+
+import aiohttp
+import pytest
+from aiohttp import web
+from astrbot.api.event import MessageChain
+from astrbot.api.message_components import At, Image, Plain, Reply, Video
+from conftest import module
+from test_adapter import message
+from test_gif_sticker import oversized_gif
+from test_native_client import VALID_GIF, VALID_JPEG, member_lookup
+from test_send_video import MP4
+
+
+async def image_adapter(
+    serve, tmp_path, *, thread="peer", outcome="accepted", fail_at=1, original=False
+):
+    msg = message(threadId=thread)
+    requests, uploads, posts = [], [], []
+    jobs = {}
+
+    async def handler(req):
+        requests.append((req.method, req.path))
+        if "/messages/" in req.path:
+            return web.json_response(msg)
+        if "/members/" in req.path:
+            return web.json_response(member_lookup(req.path.rsplit("/", 1)[-1]))
+        if req.path.endswith("/capabilities"):
+            return web.json_response(
+                {
+                    "mediaKinds": ["video"],
+                    "mediaSendMaxBytes": {"video": 1024},
+                    "mediaUploadMaxBytes": 1024,
+                }
+            )
+        if req.path.endswith("/uploads"):
+            form = await req.multipart()
+            file = await form.next()
+            assert file.name == "file"
+            video = file.filename == "video.mp4"
+            assert video or file.filename == "image.jpg"
+            assert file.headers["Content-Type"] == ("video/mp4" if video else "image/jpeg")
+            data = bytes(await file.read())
+            assert data == (MP4 if video else VALID_JPEG)
+            assert await form.next() is None
+            uploads.append(data)
+            if outcome in {"upload400", "upload503"}:
+                return web.json_response({}, status=400 if outcome == "upload400" else 503)
+            if outcome == "upload_disconnect":
+                req.transport.close()
+                return web.Response()
+            if outcome == "upload_timeout":
+                await asyncio.sleep(0.15)
+            return web.json_response(
+                {
+                    "id": f"source-{len(uploads)}",
+                    "name": file.filename,
+                    "mediaType": file.headers["Content-Type"],
+                    "byteLength": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                },
+                status=201,
+            )
+        if req.method == "POST" and req.path.endswith("/sends"):
+            payload = await req.json()
+            key = req.headers["Idempotency-Key"]
+            assert key not in [entry[0] for entry in posts]
+            posts.append((key, payload))
+            if payload.get("kind") == "media_batch":
+                items = [
+                    dict(
+                        item,
+                        index=i,
+                        state="accepted",
+                        messageId=f"mid{i}",
+                        serverMessageId=str(900 + i),
+                    )
+                    for i, item in enumerate(payload["items"])
+                ]
+                if outcome == "mismatch":
+                    items[0]["sourceId"] = "other"
+                if outcome == "partial":
+                    items[-1].update(state="failed", messageId=None, serverMessageId=None)
+                job = {
+                    "id": "batch",
+                    "kind": "send_batch",
+                    "accountId": "a",
+                    "threadId": thread,
+                    "state": "partial" if outcome == "partial" else "accepted",
+                    "result": {
+                        "items": items,
+                        "messageIds": [i["messageId"] for i in items if i["messageId"]],
+                    },
+                }
+                jobs["batch"] = job
+                if outcome in ("lost", "http503"):
+                    return web.json_response({}, status=503)
+                return web.json_response(dict(job, state="queued", result=None), status=202)
+            if payload.get("kind") == "image":
+                expected = {"threadId", "kind", "sourceId"}
+                if original:
+                    expected.add("imageQuality")
+                    assert payload["imageQuality"] == "original"
+                assert set(payload) == expected
+                state = outcome if len(uploads) == fail_at else "accepted"
+                if state in {"http400", "http408", "http503", "lost"}:
+                    status = {"http400": 400, "http408": 408, "http503": 503, "lost": 503}[state]
+                else:
+                    status = 202
+                job = {
+                    "id": f"job-{len(uploads)}",
+                    "accountId": "a",
+                    "kind": "send",
+                    "threadId": thread,
+                    "sourceId": payload["sourceId"],
+                    "state": (
+                        "queued"
+                        if state in {"poll", "http503", "read503", "auth_changed"}
+                        else state
+                    ),
+                    "serverMessageId": "901",
+                    "result": {"messageIds": ["out-1"], "profileProjection": "complete"},
+                }
+                jobs[job["id"]] = job
+                if state == "projection_unknown":
+                    job["state"] = "accepted"
+                    job["result"]["profileProjection"] = "unknown"
+                if state == "missing_receipt":
+                    job["state"] = "accepted"
+                    job["result"] = {}
+                if state == "http400":
+                    return web.json_response(
+                        {"error": {"code": "unsupported_media"}}, status=status
+                    )
+                if status != 202:
+                    return web.json_response({}, status=status)
+                return web.json_response(job, status=202)
+            return web.json_response(
+                {
+                    "id": f"text-{len(posts)}",
+                    "accountId": "a",
+                    "destination": thread,
+                    "state": "accepted",
+                }
+            )
+        if req.path.endswith("/sends/by-idempotency-key"):
+            assert req.query["key"] == posts[-1][0]
+            if outcome in {"lost", "http408"}:
+                return web.json_response({}, status=404)
+            if "batch" in jobs:
+                return web.json_response(jobs["batch"])
+            return web.json_response(jobs[f"job-{len(uploads)}"])
+        if "/jobs/" in req.path:
+            job = dict(jobs[req.path.rsplit("/", 1)[-1]])
+            if outcome in {"poll", "http503"}:
+                job["state"] = "accepted"
+            if outcome == "auth_changed":
+                assert job["state"] == "queued"
+                job.update(state="needs_review", phase="uploading", serverMessageId=None, result={})
+            if outcome == "read503":
+                return web.json_response({}, status=503)
+            return web.json_response(job)
+        return web.json_response({}, status=404)
+
+    url = await serve(handler)
+    adapter = module("adapter").WeChatNativeAdapter(
+        {
+            "id": "native-a",
+            "server_url": url,
+            "account_id": "a",
+            "token": "fake",
+            "image_quality_original": original,
+        },
+        {},
+        asyncio.Queue(),
+        state_dir=tmp_path,
+    )
+    await adapter.client.open()
+    adapter.bot_self_id = "bot"
+    adapter.client.poll_interval = 0.001
+    adapter.client.send_timeout = 1
+    # Seed the incoming event without invoking unrelated inbound-media policy.
+    adapter.state.accept("1", "m1", thread, "900", "queued")
+    converted = module("event").convert_message(msg, adapter.native_config, "bot")
+    event = module("event").WeChatNativeEvent(converted, adapter)
+    return adapter, event, requests, uploads, posts, jobs
+
+
+@pytest.mark.parametrize(
+    "source", ["bytes", "path", "url", "base64", "data", "io", "bare", "plain_path", "url_field"]
+)
+async def test_single_image_sources(serve, tmp_path, public_image_url, source):
+    encoded = base64.b64encode(VALID_JPEG).decode()
+    path = tmp_path / "测试 image.jpg"
+    path.write_bytes(VALID_JPEG)
+
+    async def download(req):
+        assert "Authorization" not in req.headers
+        assert "Cookie" not in req.headers
+        return web.Response(body=VALID_JPEG)
+
+    url = await public_image_url(download)
+    image = {
+        "bytes": Image.fromBytes(VALID_JPEG),
+        "path": Image.fromFileSystem(path),
+        "url": Image.fromURL(url),
+        "base64": Image.fromBase64(encoded),
+        "data": Image(file="data:image/jpeg;base64," + encoded),
+        "io": Image.fromIO(io.BytesIO(VALID_JPEG)),
+        "bare": Image(file=encoded),
+        "plain_path": Image(file=str(path)),
+        "url_field": Image(file="", url=url),
+    }[source]
+    adapter, event, requests, uploads, posts, _ = await image_adapter(serve, tmp_path)
+    try:
+        await event.send(MessageChain([image]))
+        assert len(uploads) == len(posts) == 1
+        assert posts[0][1] == {"threadId": "peer", "kind": "image", "sourceId": "source-1"}
+        assert adapter.state.message_status("m1") == "replied"
+        assert adapter.state.send_record(posts[0][0])["send_id"] == "job-1"
+        assert requests.index(("POST", "/v1/accounts/a/uploads")) < requests.index(
+            ("POST", "/v1/accounts/a/sends")
+        )
+    finally:
+        await adapter.terminate()
+
+
+async def gif_adapter(
+    serve, tmp_path, *, prepare_state="available", sticker=True, compression="none"
+):
+    """Serve uploads, one sticker preparation job and one sticker send."""
+    msg = message()
+    posts, uploads, preparations = [], [], []
+    native = {"prepare_state": prepare_state}
+
+    async def handler(req):
+        if "/messages/" in req.path:
+            return web.json_response(msg)
+        if "/members/" in req.path:
+            return web.json_response(member_lookup(req.path.rsplit("/", 1)[-1]))
+        if req.path.endswith("/uploads"):
+            form = await req.multipart()
+            file = await form.next()
+            data = bytes(await file.read())
+            uploads.append((file.filename, file.headers["Content-Type"], data))
+            return web.json_response(
+                {
+                    "id": f"source-{len(uploads)}",
+                    "name": file.filename,
+                    "mediaType": file.headers["Content-Type"],
+                    "byteLength": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                },
+                status=201,
+            )
+        if req.path.endswith("/sticker-preparations"):
+            body = await req.json()
+            preparations.append((req.headers["Idempotency-Key"], body))
+            return web.json_response(
+                {
+                    "id": "prep1",
+                    "accountId": "a",
+                    "kind": "sticker_prepare",
+                    "state": native["prepare_state"],
+                    "phase": "completed",
+                    "sourceId": body["sourceId"],
+                    "result": {
+                        "id": "prep1",
+                        "sourceId": body["sourceId"],
+                        "original": {
+                            "id": "prep1_original",
+                            "accountId": "a",
+                            "messageId": None,
+                            "kind": "sticker",
+                            "variant": "original",
+                            "actualVariant": "original",
+                            "state": "available",
+                            "contentType": "image/gif",
+                            "byteLength": len(VALID_GIF),
+                            "sha256": hashlib.sha256(VALID_GIF).hexdigest(),
+                        },
+                    },
+                },
+                status=202,
+            )
+        if req.path.endswith("/sends"):
+            body = await req.json()
+            posts.append((req.headers["Idempotency-Key"], body))
+            return web.json_response(
+                {
+                    "id": "job-sticker" if body.get("kind") == "sticker" else "job-image",
+                    "accountId": "a",
+                    "kind": "sticker_send" if body.get("kind") == "sticker" else "send",
+                    "threadId": "peer",
+                    "state": "available" if body.get("kind") == "sticker" else "accepted",
+                    "phase": "completed",
+                    "serverMessageId": "999",
+                    "sourceId": body.get("sourceId"),
+                    "result": {"serverAcceptance": "accepted", "messageIds": ["out-1"],
+                               "profileProjection": "complete"},
+                },
+                status=202,
+            )
+        if "/jobs/" in req.path or req.path.endswith("by-idempotency-key"):
+            return web.json_response(
+                {
+                    "id": "job-sticker",
+                    "accountId": "a",
+                    "kind": "sticker_send",
+                    "threadId": "peer",
+                    "state": "available",
+                    "phase": "completed",
+                    "serverMessageId": "999",
+                    "result": {"serverAcceptance": "accepted", "profileProjection": "complete"},
+                }
+            )
+        return web.json_response({}, status=404)
+
+    url = await serve(handler)
+    adapter = module("adapter").WeChatNativeAdapter(
+        {
+            "id": "native-a",
+            "server_url": url,
+            "account_id": "a",
+            "token": "fake",
+            "send_gif_as_sticker": sticker,
+            "gif_sticker_compression": compression,
+        },
+        {},
+        asyncio.Queue(),
+        state_dir=tmp_path,
+    )
+    await adapter.client.open()
+    adapter.bot_self_id = "bot"
+    adapter.client.poll_interval = 0.001
+    adapter.state.accept("1", "m1", "peer", "900", "queued")
+    converted = module("event").convert_message(msg, adapter.native_config, "bot")
+    event = module("event").WeChatNativeEvent(converted, adapter)
+    return adapter, event, posts, uploads, preparations
+
+
+async def test_gif_is_sent_as_a_prepared_sticker(serve, tmp_path):
+    adapter, event, posts, uploads, preparations = await gif_adapter(serve, tmp_path)
+    try:
+        await event.send(MessageChain([Image.fromBytes(VALID_GIF)]))
+        assert uploads[0][0] == "image.gif"
+        assert preparations[0][1] == {"sourceId": "source-1", "maxEdge": 1024}
+        assert posts[0][1] == {
+            "kind": "sticker",
+            "threadId": "peer",
+            "source": {"kind": "prepared", "preparationId": "prep1"},
+        }
+        assert adapter.state.message_status("m1") == "replied"
+    finally:
+        await adapter.terminate()
+
+
+async def test_gif_falls_back_to_an_image_when_preparation_fails(serve, tmp_path):
+    adapter, event, posts, _, preparations = await gif_adapter(
+        serve, tmp_path, prepare_state="failed"
+    )
+    try:
+        await event.send(MessageChain([Image.fromBytes(VALID_GIF)]))
+        assert preparations
+        assert posts[0][1]["kind"] == "image"
+        assert posts[0][1]["sourceId"] == "source-1"
+    finally:
+        await adapter.terminate()
+
+
+async def test_oversized_gif_is_compressed_before_preparation(serve, tmp_path):
+    source = oversized_gif()
+    assert len(source) > 1024 * 1024
+    adapter, event, posts, uploads, preparations = await gif_adapter(
+        serve, tmp_path, compression="auto"
+    )
+    try:
+        await event.send(MessageChain([Image.fromBytes(source)]))
+        assert uploads[0][0] == "image.gif"
+        assert len(uploads[0][2]) <= 1024 * 1024
+        assert uploads[0][2] != source
+        assert preparations[0][1] == {"sourceId": "source-1", "maxEdge": 1024}
+        assert posts[0][1]["kind"] == "sticker"
+    finally:
+        await adapter.terminate()
+
+
+async def test_gif_compression_can_be_disabled(serve, tmp_path):
+    source = oversized_gif()
+    adapter, event, _, uploads, _ = await gif_adapter(serve, tmp_path, compression="none")
+    try:
+        await event.send(MessageChain([Image.fromBytes(source)]))
+        assert uploads[0][2] == source
+    finally:
+        await adapter.terminate()
+
+
+async def test_gif_sticker_send_can_be_disabled(serve, tmp_path):
+    adapter, event, posts, _, preparations = await gif_adapter(serve, tmp_path, sticker=False)
+    try:
+        await event.send(MessageChain([Image.fromBytes(VALID_GIF)]))
+        assert not preparations
+        assert posts[0][1]["kind"] == "image"
+    finally:
+        await adapter.terminate()
+
+
+async def test_original_image_quality_is_opt_in(serve, tmp_path):
+    adapter, event, _, _, posts, _ = await image_adapter(serve, tmp_path, original=True)
+    try:
+        await event.send(MessageChain([Image.fromBytes(VALID_JPEG)]))
+        assert posts[0][1] == {
+            "threadId": "peer",
+            "kind": "image",
+            "sourceId": "source-1",
+            "imageQuality": "original",
+        }
+        assert adapter.state.message_status("m1") == "replied"
+    finally:
+        await adapter.terminate()
+
+
+async def test_standard_image_quality_omits_the_field(serve, tmp_path):
+    adapter, event, _, _, posts, _ = await image_adapter(serve, tmp_path)
+    try:
+        await event.send(MessageChain([Image.fromBytes(VALID_JPEG)]))
+        assert posts[0][1] == {"threadId": "peer", "kind": "image", "sourceId": "source-1"}
+    finally:
+        await adapter.terminate()
+
+
+@pytest.mark.parametrize("thread", ["peer", "room@chatroom"])
+@pytest.mark.parametrize("proactive", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_multiple_images_and_mixed_order(serve, tmp_path, thread, proactive, mixed):
+    adapter, event, _, uploads, posts, _ = await image_adapter(
+        serve, tmp_path, thread=thread, outcome="poll"
+    )
+    parts = [Image.fromBytes(VALID_JPEG), Image.fromBytes(VALID_JPEG)]
+    if mixed:
+        parts = [Plain("before"), parts[0], Plain("between"), parts[1], Plain("after")]
+    try:
+        if proactive:
+            session = SimpleNamespace(
+                session_id=f"a|{'group' if thread.endswith('@chatroom') else 'private'}|{thread}",
+                platform_id="native-a",
+            )
+            await adapter.send_by_session(session, MessageChain(parts))
+        else:
+            await event.send(MessageChain(parts))
+        assert len(uploads) == 2
+        assert [p.get("text", p.get("sourceId")) for _, p in posts] == (
+            ["before", "source-1", "between", "source-2", "after"]
+            if mixed
+            else ["source-1", "source-2"]
+        )
+        if thread.endswith("@chatroom") and mixed and not proactive:
+            assert posts[0][1]["mentions"] == {"userIds": ["user"]}
+            assert all("mentions" not in payload for _, payload in posts[1:])
+    finally:
+        await adapter.terminate()
+
+
+async def test_quote_and_mentions_stay_on_first_text(serve, tmp_path):
+    adapter, event, _, _, posts, _ = await image_adapter(serve, tmp_path, thread="room@chatroom")
+    try:
+        await event.send(
+            MessageChain(
+                [
+                    Reply(id="m1"),
+                    At(qq="user"),
+                    Image.fromBytes(VALID_JPEG),
+                    Plain("caption"),
+                    Image.fromBytes(VALID_JPEG),
+                    Plain("end"),
+                ]
+            )
+        )
+        assert posts[0][1]["kind"] == "image"
+        assert posts[1][1]["quote"] == {"messageId": "m1", "serverId": "900"}
+        assert posts[1][1]["mentions"] == {"userIds": ["user"]}
+        assert "quote" not in posts[-1][1]
+    finally:
+        await adapter.terminate()
+
+
+@pytest.mark.parametrize(
+    "outcome,expected",
+    [
+        ("failed", "failed"),
+        ("partial", "partial"),
+        ("cancelled", "failed"),
+        ("http400", "failed"),
+        ("queued", "needs_review"),
+        ("running", "needs_review"),
+        ("unknown", "needs_review"),
+        ("needs_review", "needs_review"),
+        ("auth_changed", "needs_review"),
+        ("lost", "needs_review"),
+        ("http408", "needs_review"),
+        ("projection_unknown", "needs_review"),
+        ("missing_receipt", "needs_review"),
+        ("read503", "needs_review"),
+    ],
+)
+async def test_upload_success_send_failure_blocks_resend(serve, tmp_path, outcome, expected):
+    adapter, event, requests, uploads, posts, _ = await image_adapter(
+        serve, tmp_path, outcome=outcome
+    )
+    if outcome in {"queued", "running", "read503", "missing_receipt"}:
+        adapter.client.send_timeout = 0.1
+    try:
+        with pytest.raises(Exception):
+            await event.send(MessageChain([Image.fromBytes(VALID_JPEG), Plain("must not send")]))
+        assert adapter.state.message_status("m1") == expected
+        row = adapter.state.send_record(posts[0][0])
+        assert row["state"] == ("cancelled" if outcome == "cancelled" else expected)
+        if outcome not in {"http400", "lost", "http408"}:
+            assert row["send_id"] == "job-1"
+        if outcome == "auth_changed":
+            assert [call for call in requests if "/jobs/" in call[1]] == [
+                ("GET", "/v1/accounts/a/jobs/job-1")
+            ]
+        with pytest.raises(RuntimeError, match="人工检查"):
+            await event.send(MessageChain([Image.fromBytes(VALID_JPEG)]))
+        assert len(uploads) == len(posts) == 1
+    finally:
+        await adapter.terminate()
+
+
+@pytest.mark.parametrize("fail_at", [1, 2])
+async def test_earlier_success_retained_as_partial(serve, tmp_path, fail_at):
+    adapter, event, _, uploads, posts, _ = await image_adapter(
+        serve, tmp_path, outcome="failed", fail_at=fail_at
+    )
+    try:
+        parts = [
+            Plain("sent"),
+            Image.fromBytes(VALID_JPEG),
+            Image.fromBytes(VALID_JPEG),
+            Plain("never"),
+        ]
+        with pytest.raises(module("native_client").SendError):
+            await event.send(MessageChain(parts))
+        assert adapter.state.message_status("m1") == "partial"
+        assert len(uploads) == fail_at
+        assert len(posts) == fail_at + 1
+        assert adapter.state.send_record(posts[0][0])["state"] == "accepted"
+    finally:
+        await adapter.terminate()
+
+
+async def test_5xx_submission_looks_up_original_job_without_repost(serve, tmp_path):
+    adapter, event, requests, uploads, posts, _ = await image_adapter(
+        serve, tmp_path, outcome="http503"
+    )
+    try:
+        await event.send(MessageChain([Image.fromBytes(VALID_JPEG)]))
+        assert len(uploads) == len(posts) == 1
+        assert ("GET", "/v1/accounts/a/sends/by-idempotency-key") in requests
+        assert adapter.state.message_status("m1") == "replied"
+    finally:
+        await adapter.terminate()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [b"not an image", b"<svg></svg>", b"BMfake", VALID_JPEG + b"x" * (10 * 1024 * 1024)],
+    ids=["invalid", "svg", "bmp", "oversize"],
+)
+async def test_unsupported_or_oversized_never_uploaded(serve, tmp_path, bad):
+    adapter, event, requests, uploads, posts, _ = await image_adapter(serve, tmp_path)
+    try:
+        with pytest.raises(ValueError):
+            await event.send(MessageChain([Image.fromBytes(bad)]))
+        assert not uploads and not posts
+        assert adapter.state.message_status("m1") == "failed"
+        assert not any(method == "POST" for method, _ in requests)
+    finally:
+        await adapter.terminate()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1/a",
+        "http://10.0.0.1/a",
+        "http://169.254.169.254/a",
+        "http://[::1]/a",
+        "http://[::ffff:127.0.0.1]/a",
+        "http://224.0.0.1/a",
+        "ftp://public.example/a",
+        "https://user:pass@public.example/a",
+        "http://public.example:6174/a",
+    ],
+)
+async def test_unsafe_url_rejected(url):
+    with pytest.raises(ValueError):
+        await module("native_client").load_outgoing_image(Image(file=url))
+
+
+@pytest.mark.parametrize(
+    "addresses", [["127.0.0.1"], ["10.1.1.1"], ["8.8.8.8", "::1"], ["169.254.169.254"]]
+)
+async def test_dns_answers_checked_at_connection(monkeypatch, addresses):
+    native = module("native_client")
+    resolver = native._PublicMediaResolver()
+
+    async def resolve(*args):
+        return [{"host": address} for address in addresses]
+
+    monkeypatch.setattr(resolver.resolver, "resolve", resolve)
+    try:
+        with pytest.raises(ValueError, match="公网"):
+            await resolver.resolve("public.example", 80)
+    finally:
+        await resolver.close()
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "private_redirect",
+        "redirect_loop",
+        "oversize",
+        "chunked_oversize",
+        "format",
+        "timeout",
+        "compressed",
+    ],
+)
+async def test_url_download_limits(public_image_url, kind):
+    native = module("native_client")
+
+    async def handler(req):
+        if kind == "private_redirect":
+            raise web.HTTPFound("http://127.0.0.1/private")
+        if kind == "redirect_loop":
+            raise web.HTTPFound("/again")
+        if kind == "oversize":
+            return web.Response(headers={"Content-Length": str(11 * 1024 * 1024)})
+        if kind == "chunked_oversize":
+            response = web.StreamResponse()
+            await response.prepare(req)
+            try:
+                for _ in range(161):
+                    await response.write(b"x" * 65536)
+            except ConnectionError:
+                pass
+            return response
+        if kind == "timeout":
+            await asyncio.sleep(0.05)
+        if kind == "compressed":
+            return web.Response(body=b"fake", headers={"Content-Encoding": "gzip"})
+        return web.Response(body=b"not image")
+
+    url = await public_image_url(handler)
+    with pytest.raises((ValueError, TimeoutError)):
+        async with asyncio.timeout(0.02 if kind == "timeout" else 5):
+            await native.load_outgoing_image(Image.fromURL(url))
+
+
+async def test_redirect_to_public_image(public_image_url):
+    async def handler(req):
+        if req.path == "/image":
+            raise web.HTTPFound("/final")
+        return web.Response(body=VALID_JPEG)
+
+    url = await public_image_url(handler)
+    data, mime = await module("native_client").load_outgoing_image(Image.fromURL(url))
+    assert data == VALID_JPEG and mime == "image/jpeg"
+
+
+async def test_pending_job_id_survives_shutdown_and_restart(serve, tmp_path):
+    adapter, event, _, uploads, posts, _ = await image_adapter(serve, tmp_path, outcome="running")
+    adapter.client.send_timeout = 30
+    task = asyncio.create_task(event.send(MessageChain([Image.fromBytes(VALID_JPEG)])))
+    for _ in range(200):
+        await asyncio.sleep(0.005)
+        if posts and adapter.state.send_record(posts[0][0])["send_id"]:
+            break
+    assert posts and adapter.state.send_record(posts[0][0])["send_id"] == "job-1"
+    path = next(tmp_path.glob("*.sqlite3"))
+    await adapter.terminate()
+    await asyncio.gather(task, return_exceptions=True)
+    state = module("state").StateStore(path)
+    try:
+        assert state.send_record(posts[0][0])["send_id"] == "job-1"
+        assert state.send_record(posts[0][0])["state"] == "needs_review"
+        assert state.message_status("m1") == "needs_review"
+        assert len(uploads) == len(posts) == 1
+    finally:
+        state.close()
+
+
+@pytest.mark.parametrize("size", [1, 3])
+async def test_recall_during_upload_prevents_send(serve, tmp_path, monkeypatch, size):
+    adapter, event, _, uploads, posts, _ = await image_adapter(serve, tmp_path)
+    request = adapter.client._request
+
+    async def recall_after_upload(method, path, **kwargs):
+        result = await request(method, path, **kwargs)
+        if path.endswith("/uploads"):
+            adapter.state.recall("peer", "900", "m1")
+        return result
+
+    monkeypatch.setattr(adapter.client, "_request", recall_after_upload)
+    adapter.client.native_version = (4, 8, 0)
+    try:
+        with pytest.raises(ValueError):
+            await event.send(MessageChain([Image.fromBytes(VALID_JPEG) for _ in range(size)]))
+        assert len(uploads) == 1 and not posts
+        assert adapter.state.message_status("m1") == "recalled"
+    finally:
+        await adapter.terminate()
+
+
+@pytest.mark.parametrize(
+    "outcome,expected",
+    [
+        ("upload400", "failed"),
+        ("upload503", "needs_review"),
+        ("upload_disconnect", "needs_review"),
+        ("upload_timeout", "needs_review"),
+    ],
+)
+async def test_upload_failure_never_submits_send_or_retries(
+    serve, tmp_path, monkeypatch, outcome, expected
+):
+    adapter, event, requests, uploads, posts, _ = await image_adapter(
+        serve, tmp_path, outcome=outcome
+    )
+    if outcome == "upload_timeout":
+        request = adapter.client._request
+
+        async def request_with_upload_timeout(method, path, **kwargs):
+            if path.endswith("/uploads"):
+                kwargs["timeout"] = aiohttp.ClientTimeout(total=0.03)
+            return await request(method, path, **kwargs)
+
+        monkeypatch.setattr(adapter.client, "_request", request_with_upload_timeout)
+    try:
+        with pytest.raises(module("native_client").NativeAPIError):
+            await event.send(MessageChain([Image.fromBytes(VALID_JPEG), Plain("never")]))
+        assert adapter.state.message_status("m1") == expected
+        assert len(uploads) == 1 and not posts
+        assert len([path for method, path in requests if method == "POST"]) == 1
+        with pytest.raises(RuntimeError, match="人工检查"):
+            await event.send(MessageChain([Image.fromBytes(VALID_JPEG)]))
+        assert len(uploads) == 1
+    finally:
+        await adapter.terminate()
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"id": "foreign-job"},
+        {"accountId": "foreign"},
+        {"threadId": "foreign"},
+        {"kind": "download"},
+        {"sourceId": "foreign"},
+        {"serverMessageId": "changed"},
+    ],
+)
+async def test_polled_job_identity_mismatch_is_retained(serve, tmp_path, monkeypatch, changes):
+    adapter, event, _, uploads, posts, jobs = await image_adapter(serve, tmp_path, outcome="queued")
+
+    async def bad_job(job_id):
+        return {**jobs[job_id], **changes, "state": "accepted"}
+
+    monkeypatch.setattr(adapter.client, "job", bad_job)
+    try:
+        with pytest.raises(module("native_client").SendError, match="receipt_identity_mismatch"):
+            await event.send(MessageChain([Image.fromBytes(VALID_JPEG), Plain("never")]))
+        assert len(uploads) == len(posts) == 1
+        assert adapter.state.message_status("m1") == "needs_review"
+        assert adapter.state.send_record(posts[0][0])["send_id"] == "job-1"
+    finally:
+        await adapter.terminate()
+
+
+async def test_later_invalid_image_leaves_accepted_image_and_partial(serve, tmp_path):
+    adapter, event, _, uploads, posts, _ = await image_adapter(serve, tmp_path)
+    try:
+        with pytest.raises(ValueError):
+            await event.send(
+                MessageChain([Image.fromBytes(VALID_JPEG), Image.fromBytes(b"invalid")])
+            )
+        assert len(uploads) == len(posts) == 1
+        assert adapter.state.message_status("m1") == "partial"
+        assert adapter.state.send_record(posts[0][0])["state"] == "accepted"
+    finally:
+        await adapter.terminate()
+
+
+@pytest.mark.parametrize("metadata", [Reply(id="m1"), At(qq="user")])
+async def test_image_only_explicit_quote_or_mention_rejected_before_upload(
+    serve, tmp_path, metadata
+):
+    adapter, event, _, uploads, posts, _ = await image_adapter(
+        serve, tmp_path, thread="room@chatroom"
+    )
+    try:
+        with pytest.raises(ValueError, match="文本"):
+            await event.send(MessageChain([metadata, Image.fromBytes(VALID_JPEG)]))
+        assert not uploads and not posts
+    finally:
+        await adapter.terminate()
+
+
+async def test_oversized_local_file_rejected(tmp_path):
+    path = tmp_path / "large.jpg"
+    with path.open("wb") as stream:
+        stream.truncate(10 * 1024 * 1024 + 1)
+    with pytest.raises(ValueError, match="大小限制"):
+        await module("native_client").load_outgoing_image(Image.fromFileSystem(path))
+
+
+@pytest.mark.parametrize(
+    "size,outcome", [(2, "accepted"), (3, "accepted"), (3, "partial"), (3, "mismatch")]
+)
+async def test_native_album_receipt(serve, tmp_path, size, outcome):
+    adapter, event, _, uploads, posts, _ = await image_adapter(
+        serve, tmp_path, outcome=outcome, original=True
+    )
+    adapter.client.native_version = (4, 8, 0)
+    try:
+        chain = MessageChain([Image.fromBytes(VALID_JPEG) for _ in range(size)])
+        if outcome == "accepted":
+            await event.send(chain)
+        else:
+            with pytest.raises(module("native_client").SendError):
+                await event.send(chain)
+            with pytest.raises(RuntimeError):
+                await event.send(chain)
+        assert len(uploads) == size and len(posts) == 1
+        key, payload = posts[0]
+        assert payload == {
+            "kind": "media_batch",
+            "threadId": "peer",
+            "asSet": size >= 3,
+            "items": [
+                {"kind": "image", "sourceId": f"source-{i + 1}", "imageQuality": "original"}
+                for i in range(size)
+            ],
+        }
+        row = adapter.state.send_record(key)
+        assert row["send_id"] == "batch"
+        assert row["state"] == ("needs_review" if outcome == "mismatch" else outcome)
+    finally:
+        await adapter.terminate()
+
+
+async def test_mixed_album_and_text_order(serve, tmp_path):
+    adapter, event, _, uploads, posts, _ = await image_adapter(serve, tmp_path)
+    adapter.client.native_version = (4, 9, 0)
+    path = tmp_path / "video.mp4"
+    path.write_bytes(MP4)
+    try:
+        image = Image.fromBytes(VALID_JPEG)
+        await event.send(
+            MessageChain([image, Video.fromFileSystem(path), image, Plain("end"), image])
+        )
+        assert uploads == [VALID_JPEG, MP4, VALID_JPEG, VALID_JPEG]
+        assert [p.get("kind", "text") for _, p in posts] == ["media_batch", "text", "image"]
+        assert [i["kind"] for i in posts[0][1]["items"]] == ["image", "video", "image"]
+    finally:
+        await adapter.terminate()
+
+
+async def test_pre_album_version_sends_separately(serve, tmp_path):
+    adapter, event, _, _, posts, _ = await image_adapter(serve, tmp_path)
+    adapter.client.native_version = (4, 7, 1)
+    try:
+        await event.send(MessageChain([Image.fromBytes(VALID_JPEG) for _ in range(3)]))
+        assert [p["kind"] for _, p in posts] == ["image"] * 3
+    finally:
+        await adapter.terminate()
+
+
+@pytest.mark.parametrize("outcome", ["http503", "lost"])
+async def test_album_recovers_only_by_original_key(serve, tmp_path, outcome):
+    adapter, event, requests, uploads, posts, _ = await image_adapter(
+        serve, tmp_path, outcome=outcome
+    )
+    adapter.client.native_version = (4, 8, 0)
+    try:
+        chain = MessageChain([Image.fromBytes(VALID_JPEG) for _ in range(3)])
+        if outcome == "lost":
+            with pytest.raises(module("native_client").SendError):
+                await event.send(chain)
+            assert adapter.state.message_status("m1") == "needs_review"
+        else:
+            await event.send(chain)
+            assert adapter.state.message_status("m1") == "replied"
+        assert len(uploads) == 3 and len(posts) == 1
+        assert requests[-1] == ("GET", "/v1/accounts/a/sends/by-idempotency-key")
+    finally:
+        await adapter.terminate()
